@@ -39,12 +39,21 @@ Nhiệm vụ của bạn:
    - 'LOW': Thắc mắc chung, hỏi thăm, cảm ơn, hoặc CÂU PHỦ ĐỊNH ("tôi không đau gì", "hết đau rồi", "khỏe rồi").
 
 3. Trích xuất các trường dữ liệu (slots):
-   - Với 'create_health_record':
-     * metricType: Enum ['BLOOD_PRESSURE', 'BLOOD_GLUCOSE', 'HEART_RATE', 'SPO2', 'TEMPERATURE', 'WEIGHT', 'HEIGHT', 'BMI']
-     * valueNumeric: Số đo chính
-     * secondaryValue: Số đo phụ (huyết áp tâm trương)
-     * unit: Đơn vị chuẩn ('mmHg', 'mmol/L', 'bpm', '%', '°C', 'kg', 'cm')
-     * note: Ghi chú nếu có
+   - Với 'create_health_record' (HỖ TRỢ NHIỀU CHỈ SỐ TRONG CÙNG MỘT CÂU NÓI):
+     Trả về mảng `records` chứa TẤT CẢ các chỉ số đo lường được nhắc tới theo thứ tự xuất hiện:
+     * records: Mảng các object, mỗi object gồm:
+       - metricType: Enum ['BLOOD_PRESSURE', 'BLOOD_GLUCOSE', 'HEART_RATE', 'SPO2', 'TEMPERATURE', 'WEIGHT', 'HEIGHT', 'BMI']
+       - valueNumeric: Số đo chính (null nếu chưa nói giá trị)
+       - secondaryValue: Số đo phụ (chỉ dùng cho huyết áp tâm trương, còn lại null)
+       - unit: Đơn vị chuẩn ('mmHg', 'mmol/L', 'mg/dL', 'bpm', '%', '°C', 'kg', 'cm', 'kg/m²')
+       - note: Ghi chú nếu có (hoặc null)
+     * Ví dụ: "đo chỉ số huyết áp 130/85 và đường huyết 80" ->
+       "records": [
+         {"metricType": "BLOOD_PRESSURE", "valueNumeric": 130, "secondaryValue": 85, "unit": "mmHg", "note": null},
+         {"metricType": "BLOOD_GLUCOSE", "valueNumeric": 80, "secondaryValue": null, "unit": "mmol/L", "note": null}
+       ]
+     * Nếu có chỉ số nguy hiểm (huyết áp >= 180/120 hoặc <= 80/50, nhịp tim > 150 hoặc < 40, SpO2 < 90, nhiệt độ > 40 hoặc < 35), đặt urgency = "URGENT".
+     * Nếu phiên trước đang chờ bệnh nhân bổ sung số đo cho một chỉ số và bệnh nhân chỉ trả lời số (vd: "80" hoặc "130/85"), giữ intent = "create_health_record" và điền số vào `records` tương ứng.
 
    - Với 'create_care_request' (Đặc biệt cho quy trình Sàng lọc lâm sàng):
      * primary_symptom: Triệu chứng chính (ví dụ: 'đau đầu', 'sốt', 'đau bụng', 'chóng mặt'...)
@@ -76,8 +85,54 @@ Nhiệm vụ của bạn:
 # Bảng từ số tiếng Việt sang số
 VIETNAMESE_NUMBERS = {
     "không": 0, "một": 1, "mốt": 1, "hai": 2, "ba": 3, "bốn": 4, "tư": 4, "năm": 5, "lăm": 5,
-    "sáu": 6, "bảy": 7, "bảy": 7, "tám": 8, "chín": 9, "mười": 10
+    "sáu": 6, "bảy": 7, "tám": 8, "chín": 9, "mười": 10
 }
+
+# Cấu hình nhận diện nhiều chỉ số sức khỏe trong cùng 1 câu nói
+HEALTH_METRIC_SPECS: List[Dict[str, Any]] = [
+    {
+        "metricType": "BLOOD_PRESSURE",
+        "patterns": [r"huyết áp"],
+        "unit": "mmHg",
+    },
+    {
+        "metricType": "BLOOD_GLUCOSE",
+        "patterns": [r"đường huyết", r"tiểu đường"],
+        "unit": "mmol/L",
+    },
+    {
+        "metricType": "HEART_RATE",
+        "patterns": [r"nhịp tim", r"\bmạch\b"],
+        "unit": "bpm",
+    },
+    {
+        "metricType": "SPO2",
+        "patterns": [r"spo2", r"\boxy\b"],
+        "unit": "%",
+    },
+    {
+        "metricType": "TEMPERATURE",
+        "patterns": [r"nhiệt độ", r"thân nhiệt", r"\bsốt\b"],
+        "unit": "°C",
+    },
+    {
+        "metricType": "WEIGHT",
+        "patterns": [r"cân nặng", r"(?:^|\s)nặng(?=\s+\d)"],
+        "unit": "kg",
+    },
+    {
+        "metricType": "HEIGHT",
+        "patterns": [r"chiều cao", r"(?<!huyết áp\s)(?<!sốt\s)\bcao(?=\s+\d)"],
+        "unit": "cm",
+    },
+    {
+        "metricType": "BMI",
+        "patterns": [r"\bbmi\b"],
+        "unit": "kg/m²",
+    },
+]
+
+DURATION_FOLLOWING_RE = re.compile(r"^\s*\d+(?:[.,]\d+)?\s*(?:tiếng|giờ|ngày|phút|tuần|tháng)\b", re.IGNORECASE)
 
 # 🔴 URGENT: Triệu chứng nguy hiểm tính mạng
 URGENT_KEYWORDS = [
@@ -138,16 +193,95 @@ def extract_vietnamese_numbers(text: str) -> list[float]:
     elif "một trăm mười" in text_lower or "110" in text_lower:
         found_nums.append(110.0)
 
-    if "tám mươi" in text_lower or "80" in text_lower:
-        found_nums.append(80.0)
-    elif "tám lăm" in text_lower or "tám mươi lăm" in text_lower or "85" in text_lower:
+    if "tám lăm" in text_lower or "tám mươi lăm" in text_lower or "85" in text_lower:
         found_nums.append(85.0)
+    elif "tám mươi" in text_lower or "80" in text_lower:
+        found_nums.append(80.0)
     elif "bảy mươi" in text_lower or "70" in text_lower:
         found_nums.append(70.0)
     elif "chín mươi" in text_lower or "90" in text_lower:
         found_nums.append(90.0)
         
     return found_nums
+
+def _normalize_records_from_params(params: Optional[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Chuẩn hóa parameters thành danh sách records (hỗ trợ cả schema mới và legacy 1 chỉ số)."""
+    if not params:
+        return []
+    records = params.get("records")
+    if isinstance(records, list):
+        return [dict(r) for r in records if isinstance(r, dict)]
+    if params.get("metricType"):
+        return [{
+            "metricType": params.get("metricType"),
+            "valueNumeric": params.get("valueNumeric"),
+            "secondaryValue": params.get("secondaryValue"),
+            "unit": params.get("unit"),
+            "note": params.get("note"),
+        }]
+    return []
+
+def _extract_health_records(text: str) -> List[Dict[str, Any]]:
+    """Trích xuất tất cả chỉ số sức khỏe và số đo tương ứng theo thứ tự xuất hiện trong câu."""
+    matches: List[Dict[str, Any]] = []
+    for spec in HEALTH_METRIC_SPECS:
+        for pat in spec["patterns"]:
+            for m in re.finditer(pat, text, re.IGNORECASE):
+                matches.append({
+                    "start": m.start(),
+                    "end": m.end(),
+                    "matched": m.group(0).strip().lower(),
+                    "spec": spec,
+                })
+
+    if not matches:
+        return []
+
+    # Sắp xếp theo vị trí xuất hiện, ưu tiên match dài hơn nếu trùng vị trí bắt đầu
+    matches.sort(key=lambda item: (item["start"], -(item["end"] - item["start"])))
+
+    # Loại bỏ các match chồng lấn
+    filtered: List[Dict[str, Any]] = []
+    for item in matches:
+        if not filtered or item["start"] >= filtered[-1]["end"]:
+            filtered.append(item)
+
+    records: List[Dict[str, Any]] = []
+    for idx, item in enumerate(filtered):
+        spec = item["spec"]
+        metric_type = spec["metricType"]
+        next_start = filtered[idx + 1]["start"] if idx + 1 < len(filtered) else len(text)
+        segment = text[item["end"]:next_start]
+
+        # Với từ khóa "sốt", chỉ coi là chỉ số nhiệt độ nếu theo sau là số đo nhiệt độ (không phải thời gian như "sốt 2 ngày")
+        if item["matched"] == "sốt":
+            if DURATION_FOLLOWING_RE.search(segment):
+                continue
+            seg_nums_check = extract_vietnamese_numbers(segment)
+            if not seg_nums_check:
+                continue
+
+        seg_nums = extract_vietnamese_numbers(segment)
+        # Fallback nếu người dùng nói số trước tên chỉ số (vd: "130/85 huyết áp")
+        if not seg_nums and idx == 0 and len(filtered) == 1:
+            prefix = text[:item["start"]]
+            seg_nums = extract_vietnamese_numbers(prefix)
+
+        val_num = seg_nums[0] if len(seg_nums) > 0 else None
+        sec_val = seg_nums[1] if (metric_type == "BLOOD_PRESSURE" and len(seg_nums) > 1) else None
+
+        unit = spec["unit"]
+        if metric_type == "BLOOD_GLUCOSE" and "mg/dl" in segment.lower():
+            unit = "mg/dL"
+
+        records.append({
+            "metricType": metric_type,
+            "valueNumeric": val_num,
+            "secondaryValue": sec_val,
+            "unit": unit,
+        })
+
+    return records
 
 def _is_negated(text: str) -> bool:
     for pattern in NEGATION_PATTERNS:
@@ -287,22 +421,46 @@ class AiEngine:
         transcript: str,
         previous_session: Optional[Dict[str, Any]] = None
     ) -> Dict[str, Any]:
+        result: Optional[Dict[str, Any]] = None
+
         # 1. Gọi Gemini nếu có cấu hình
         if self.provider == "GEMINI" and self.gemini_client and settings.GEMINI_API_KEY:
             try:
-                return await self._call_gemini(transcript, previous_session)
+                result = await self._call_gemini(transcript, previous_session)
             except Exception as e:
                 logger.warning(f"[AI Engine Warning] Lỗi gọi Gemini: {e}, dùng fallback parser.")
 
         # 2. Gọi OpenAI nếu có cấu hình
-        if self.provider == "OPENAI" and self.openai_client and settings.OPENAI_API_KEY:
+        if result is None and self.provider == "OPENAI" and self.openai_client and settings.OPENAI_API_KEY:
             try:
-                return await self._call_openai(transcript, previous_session)
+                result = await self._call_openai(transcript, previous_session)
             except Exception as e:
                 logger.warning(f"[AI Engine Warning] Lỗi gọi OpenAI: {e}, dùng fallback parser.")
 
         # 3. Rule-based Fallback Parser
-        return self._rule_based_parse(transcript, previous_session)
+        if result is None:
+            result = self._rule_based_parse(transcript, previous_session)
+
+        return self._postprocess_extraction(result)
+
+    def _postprocess_extraction(self, result: Dict[str, Any]) -> Dict[str, Any]:
+        """Chuẩn hóa danh sách records và kiểm tra ngưỡng nguy hiểm cho create_health_record."""
+        if result.get("intent") != "create_health_record":
+            return result
+
+        params = result.get("parameters") or {}
+        records = _normalize_records_from_params(params)
+        if records:
+            result["parameters"] = {"records": records}
+            for rec in records:
+                if _check_dangerous_vitals(
+                    rec.get("metricType", ""),
+                    rec.get("valueNumeric"),
+                    rec.get("secondaryValue")
+                ):
+                    result["urgency"] = "URGENT"
+                    break
+        return result
 
     async def _call_gemini(self, transcript: str, previous_session: Optional[Dict[str, Any]]) -> Dict[str, Any]:
         if not self.gemini_client or types is None:
@@ -419,62 +577,50 @@ class AiEngine:
                 }
 
         # ============================================================
-        # 3. ĐO CHỈ SỐ SỨC KHỎE (Health Records)
+        # 3. ĐO CHỈ SỐ SỨC KHỎE (Health Records - hỗ trợ nhiều chỉ số)
         # ============================================================
-        nums = extract_vietnamese_numbers(text)
-        if "huyết áp" in text or (prev_intent == "create_health_record" and prev_params.get("metricType") == "BLOOD_PRESSURE"):
-            val_num = nums[0] if len(nums) > 0 else prev_params.get("valueNumeric")
-            sec_val = nums[1] if len(nums) > 1 else prev_params.get("secondaryValue")
-            urgency = "URGENT" if (val_num and _check_dangerous_vitals("BLOOD_PRESSURE", val_num, sec_val)) else "MODERATE"
+        extracted_records = _extract_health_records(text)
+        if extracted_records:
+            urgency = "MODERATE"
+            for rec in extracted_records:
+                if _check_dangerous_vitals(rec["metricType"], rec.get("valueNumeric"), rec.get("secondaryValue")):
+                    urgency = "URGENT"
+                    break
             return {
                 "intent": "create_health_record",
                 "urgency": urgency,
                 "confidence": 0.90,
-                "parameters": {
-                    "metricType": "BLOOD_PRESSURE",
-                    "valueNumeric": val_num,
-                    "secondaryValue": sec_val,
-                    "unit": "mmHg"
+                "parameters": {"records": extracted_records}
+            }
+
+        # Nếu phiên trước đang hỏi bổ sung số đo cho các chỉ số chưa đủ giá trị
+        if prev_intent == "create_health_record":
+            prev_records = _normalize_records_from_params(prev_params)
+            nums = extract_vietnamese_numbers(text)
+            if prev_records and nums:
+                updated_records: List[Dict[str, Any]] = []
+                num_idx = 0
+                for rec in prev_records:
+                    rec_copy = dict(rec)
+                    if rec_copy.get("valueNumeric") is None and num_idx < len(nums):
+                        rec_copy["valueNumeric"] = nums[num_idx]
+                        num_idx += 1
+                        if rec_copy.get("metricType") == "BLOOD_PRESSURE" and num_idx < len(nums):
+                            rec_copy["secondaryValue"] = nums[num_idx]
+                            num_idx += 1
+                    updated_records.append(rec_copy)
+
+                urgency = "MODERATE"
+                for rec in updated_records:
+                    if _check_dangerous_vitals(rec.get("metricType", ""), rec.get("valueNumeric"), rec.get("secondaryValue")):
+                        urgency = "URGENT"
+                        break
+                return {
+                    "intent": "create_health_record",
+                    "urgency": urgency,
+                    "confidence": 0.90,
+                    "parameters": {"records": updated_records}
                 }
-            }
-
-        if "đường huyết" in text or "tiểu đường" in text:
-            return {
-                "intent": "create_health_record",
-                "urgency": "MODERATE",
-                "confidence": 0.85,
-                "parameters": {"metricType": "BLOOD_GLUCOSE", "valueNumeric": nums[0] if nums else None, "unit": "mmol/L"}
-            }
-
-        if "nhịp tim" in text or "mạch" in text:
-            val = nums[0] if nums else None
-            urgency = "URGENT" if (val and _check_dangerous_vitals("HEART_RATE", val)) else "MODERATE"
-            return {
-                "intent": "create_health_record",
-                "urgency": urgency,
-                "confidence": 0.85,
-                "parameters": {"metricType": "HEART_RATE", "valueNumeric": val, "unit": "bpm"}
-            }
-
-        if "spo2" in text or "oxy" in text:
-            val = nums[0] if nums else None
-            urgency = "URGENT" if (val and _check_dangerous_vitals("SPO2", val)) else "MODERATE"
-            return {
-                "intent": "create_health_record",
-                "urgency": urgency,
-                "confidence": 0.85,
-                "parameters": {"metricType": "SPO2", "valueNumeric": val, "unit": "%"}
-            }
-
-        if "nhiệt độ" in text or "sốt" in text and nums:
-            val = nums[0] if nums else None
-            urgency = "URGENT" if (val and _check_dangerous_vitals("TEMPERATURE", val)) else "MODERATE"
-            return {
-                "intent": "create_health_record",
-                "urgency": urgency,
-                "confidence": 0.85,
-                "parameters": {"metricType": "TEMPERATURE", "valueNumeric": val, "unit": "°C"}
-            }
 
         # ============================================================
         # 4. SÀNG LỌC TRIỆU CHỨNG 🟡 MODERATE (Adaptive Screening)

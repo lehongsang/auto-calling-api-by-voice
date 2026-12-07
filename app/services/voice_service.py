@@ -1,3 +1,4 @@
+import asyncio
 import logging
 from typing import Optional, Dict, Any, List
 
@@ -11,10 +12,60 @@ from app.schemas.voice import (
 from app.schemas.health_record import CreateHealthRecordPayload, HealthMetricType
 from app.schemas.care_request import CreateCareRequestPayload
 from app.services.session_manager import session_manager
-from app.services.ai_engine import ai_engine
+from app.services.ai_engine import ai_engine, _normalize_records_from_params, _check_dangerous_vitals
 from app.services.vndoctor_client import vndoctor_client
 
 logger = logging.getLogger(__name__)
+
+METRIC_NAME_VI: Dict[str, str] = {
+    "BLOOD_PRESSURE": "huyết áp",
+    "BLOOD_GLUCOSE": "đường huyết",
+    "HEART_RATE": "nhịp tim",
+    "SPO2": "SpO2",
+    "TEMPERATURE": "nhiệt độ",
+    "WEIGHT": "cân nặng",
+    "HEIGHT": "chiều cao",
+    "BMI": "BMI",
+}
+
+DEFAULT_UNIT_MAP: Dict[str, str] = {
+    "BLOOD_PRESSURE": "mmHg",
+    "BLOOD_GLUCOSE": "mmol/L",
+    "HEART_RATE": "bpm",
+    "SPO2": "%",
+    "TEMPERATURE": "°C",
+    "WEIGHT": "kg",
+    "HEIGHT": "cm",
+    "BMI": "kg/m²",
+}
+
+def _format_metric_number(val: float) -> str:
+    return str(int(val)) if float(val).is_integer() else str(val)
+
+def _format_record_summary(metric_type: str, value_numeric: float, secondary_value: Optional[float], unit: str) -> str:
+    name_vi = METRIC_NAME_VI.get(metric_type, metric_type)
+    detail_val = _format_metric_number(value_numeric)
+    if secondary_value is not None:
+        detail_val += f"/{_format_metric_number(secondary_value)}"
+    return f"{name_vi} ({detail_val} {unit})"
+
+def _merge_health_records(
+    prev_records: List[Dict[str, Any]],
+    incoming_records: List[Dict[str, Any]]
+) -> List[Dict[str, Any]]:
+    """Hợp nhất các chỉ số đã có từ phiên trước với chỉ số mới trích xuất (tránh trùng lặp)."""
+    if not incoming_records:
+        return prev_records
+    if not prev_records:
+        return incoming_records
+
+    incoming_types = {r.get("metricType") for r in incoming_records if r.get("metricType")}
+    merged: List[Dict[str, Any]] = [
+        rec for rec in prev_records
+        if rec.get("valueNumeric") is not None and rec.get("metricType") not in incoming_types
+    ]
+    merged.extend(incoming_records)
+    return merged
 
 # Từ điển câu hỏi thích ứng (Dynamic Screening Questions)
 SYMPTOM_QUESTIONS: Dict[str, Dict[str, str]] = {
@@ -100,8 +151,9 @@ class VoiceService:
 
         # ============================================================
         # 4. XỬ LÝ 🔴 URGENT: NGUY HIỂM TÍNH MẠNG -> GỌI API NGAY LẬP TỨC
+        # (Chỉ số sức khỏe bất thường vẫn đi qua _handle_health_record để lưu & cảnh báo)
         # ============================================================
-        if urgency == UrgencyLevel.URGENT.value or urgency == "URGENT":
+        if (urgency == UrgencyLevel.URGENT.value or urgency == "URGENT") and intent != "create_health_record":
             return await self._handle_urgent_care_request(token, session_id, request, current_params)
 
         # ============================================================
@@ -425,87 +477,193 @@ class VoiceService:
         current_params: Dict[str, Any],
         urgency: str
     ) -> VoiceCommandResponse:
-        """Xử lý ghi nhận chỉ số sức khỏe"""
+        """Xử lý ghi nhận một hoặc nhiều chỉ số sức khỏe trong cùng 1 câu nói."""
         health_profile_id = (
             request.context.health_profile_id if request.context and request.context.health_profile_id
             else previous_session.get("health_profile_id") if previous_session else None
         )
 
-        metric_type = current_params.get("metricType")
-        value_numeric = current_params.get("valueNumeric")
+        incoming_records = _normalize_records_from_params(current_params)
+        prev_records = (
+            _normalize_records_from_params(previous_session.get("parameters"))
+            if previous_session and previous_session.get("intent") == "create_health_record"
+            else []
+        )
+        records = _merge_health_records(prev_records, incoming_records)
+        valid_records = [r for r in records if r.get("metricType")]
 
-        if not metric_type:
-            session_manager.save_session(session_id, {"intent": "create_health_record", "parameters": current_params, "health_profile_id": health_profile_id})
+        if not valid_records:
+            session_manager.save_session(session_id, {
+                "intent": "create_health_record",
+                "parameters": {"records": []},
+                "health_profile_id": health_profile_id
+            })
             return VoiceCommandResponse(
                 status=VoiceResponseStatus.NEED_MORE_INFO,
                 session_id=session_id,
                 intent="create_health_record",
                 missing_fields=["metricType"],
-                collected_data=current_params,
+                collected_data={"records": []},
                 response_message="Bác muốn ghi nhận chỉ số nào ạ? Ví dụ như huyết áp, nhịp tim hay đường huyết?"
             )
 
-        if value_numeric is None:
-            session_manager.save_session(session_id, {"intent": "create_health_record", "parameters": current_params, "health_profile_id": health_profile_id})
-            metric_name_vi = {
-                "BLOOD_PRESSURE": "huyết áp",
-                "BLOOD_GLUCOSE": "đường huyết",
-                "HEART_RATE": "nhịp tim",
-                "WEIGHT": "cân nặng",
-                "TEMPERATURE": "nhiệt độ",
-                "SPO2": "SpO2"
-            }.get(metric_type, metric_type)
+        complete_records = [r for r in valid_records if r.get("valueNumeric") is not None]
+        incomplete_records = [r for r in valid_records if r.get("valueNumeric") is None]
+
+        if not complete_records:
+            session_manager.save_session(session_id, {
+                "intent": "create_health_record",
+                "parameters": {"records": valid_records},
+                "health_profile_id": health_profile_id
+            })
+            first_missing_type = str(incomplete_records[0].get("metricType"))
+            metric_name_vi = METRIC_NAME_VI.get(first_missing_type, first_missing_type)
             return VoiceCommandResponse(
                 status=VoiceResponseStatus.NEED_MORE_INFO,
                 session_id=session_id,
                 intent="create_health_record",
                 missing_fields=["valueNumeric"],
-                collected_data=current_params,
+                collected_data={"records": valid_records},
                 response_message=f"Bác vừa đo chỉ số {metric_name_vi} được bao nhiêu ạ?"
             )
 
         if not health_profile_id:
-            session_manager.save_session(session_id, {"intent": "create_health_record", "parameters": current_params})
+            session_manager.save_session(session_id, {
+                "intent": "create_health_record",
+                "parameters": {"records": valid_records}
+            })
             return VoiceCommandResponse(
                 status=VoiceResponseStatus.NEED_MORE_INFO,
                 session_id=session_id,
                 intent="create_health_record",
                 missing_fields=["healthProfileId"],
-                collected_data=current_params,
+                collected_data={"records": valid_records},
                 response_message="Bác muốn lưu chỉ số này vào hồ sơ sức khỏe của ai ạ? Bác vui lòng chọn hồ sơ trên màn hình nhé."
             )
 
-        payload = CreateHealthRecordPayload(
-            healthProfileId=health_profile_id,
-            metricType=HealthMetricType(metric_type),
-            valueNumeric=float(value_numeric),
-            secondaryValue=float(current_params["secondaryValue"]) if current_params.get("secondaryValue") is not None else None,
-            unit=current_params.get("unit", "mmHg"),
-            note=current_params.get("note", "Ghi nhận qua giọng nói")
+        # Xây dựng payload cho tất cả các chỉ số đã đủ dữ liệu
+        payloads: List[CreateHealthRecordPayload] = []
+        build_errors: List[str] = []
+        has_urgent = urgency == UrgencyLevel.URGENT.value or urgency == "URGENT"
+
+        for rec in complete_records:
+            metric_type = str(rec["metricType"])
+            try:
+                metric_enum = HealthMetricType(metric_type)
+                val_num = float(rec["valueNumeric"])
+                sec_val = float(rec["secondaryValue"]) if rec.get("secondaryValue") is not None else None
+            except (ValueError, TypeError) as e:
+                build_errors.append(f"{METRIC_NAME_VI.get(metric_type, metric_type)}: dữ liệu không hợp lệ ({e})")
+                continue
+
+            if _check_dangerous_vitals(metric_type, val_num, sec_val):
+                has_urgent = True
+
+            unit = rec.get("unit") or DEFAULT_UNIT_MAP.get(metric_type, "")
+            note = rec.get("note") or "Ghi nhận qua giọng nói"
+            payloads.append(CreateHealthRecordPayload(
+                healthProfileId=health_profile_id,
+                metricType=metric_enum,
+                valueNumeric=val_num,
+                secondaryValue=sec_val,
+                unit=unit,
+                note=note
+            ))
+
+        # Gọi BE VN Doctor song song cho từng chỉ số
+        api_responses = await asyncio.gather(
+            *(vndoctor_client.create_health_record(token, p) for p in payloads),
+            return_exceptions=True
         )
 
-        try:
-            res = await vndoctor_client.create_health_record(token, payload)
+        succeeded_results: List[Dict[str, Any]] = []
+        saved_summaries: List[str] = []
+        errors: List[str] = list(build_errors)
+
+        for payload, res in zip(payloads, api_responses):
+            summary = _format_record_summary(
+                payload.metricType.value,
+                payload.valueNumeric,
+                payload.secondaryValue,
+                payload.unit
+            )
+            if isinstance(res, Exception):
+                errors.append(f"{summary}: {str(res)}")
+            elif isinstance(res, dict):
+                succeeded_results.append(res)
+                saved_summaries.append(summary)
+
+        warning_text = (
+            " Lưu ý: Có chỉ số đang ở mức NGUY HIỂM, bác hãy nghỉ ngơi và liên hệ bác sĩ nếu thấy khó chịu ạ."
+            if has_urgent else ""
+        )
+        response_urgency = (
+            UrgencyLevel.URGENT if has_urgent
+            else UrgencyLevel(urgency) if urgency in UrgencyLevel.__members__
+            else UrgencyLevel.MODERATE
+        )
+        packed_api_result: Optional[Dict[str, Any]] = None
+        if succeeded_results:
+            packed_api_result = (
+                succeeded_results[0] if len(succeeded_results) == 1 and not errors
+                else {
+                    "count": len(succeeded_results),
+                    "records": succeeded_results,
+                    **({"errors": errors} if errors else {})
+                }
+            )
+
+        # Nếu còn chỉ số khác trong cùng câu chưa có giá trị -> lưu lại phần thiếu vào session để hỏi tiếp
+        if incomplete_records:
+            session_manager.save_session(session_id, {
+                "intent": "create_health_record",
+                "parameters": {"records": incomplete_records},
+                "health_profile_id": health_profile_id
+            })
+            first_missing_type = str(incomplete_records[0].get("metricType"))
+            missing_name_vi = METRIC_NAME_VI.get(first_missing_type, first_missing_type)
+            prefix = f"Đã lưu chỉ số {', '.join(saved_summaries)}. " if saved_summaries else ""
+            return VoiceCommandResponse(
+                status=VoiceResponseStatus.NEED_MORE_INFO,
+                session_id=session_id,
+                intent="create_health_record",
+                urgency=response_urgency,
+                missing_fields=["valueNumeric"],
+                collected_data={"records": incomplete_records, "saved": saved_summaries},
+                api_result=packed_api_result,
+                api_results=succeeded_results or None,
+                response_message=f"{prefix}Bác vừa đo chỉ số {missing_name_vi} được bao nhiêu ạ?{warning_text}"
+            )
+
+        if succeeded_results:
             session_manager.clear_session(session_id)
-            detail_val = f"{payload.valueNumeric}" + (f"/{payload.secondaryValue}" if payload.secondaryValue else "")
-            
-            warning_text = ""
-            if urgency == UrgencyLevel.URGENT.value or urgency == "URGENT":
-                warning_text = " Lưu ý: Chỉ số này đang ở mức NGUY HIỂM, bác hãy nghỉ ngơi và liên hệ bác sĩ nếu thấy khó chịu ạ."
+            if len(saved_summaries) == 1 and not errors:
+                msg = f"Đã lưu thành công chỉ số {saved_summaries[0]} vào hồ sơ sức khỏe.{warning_text}"
+            elif not errors:
+                msg = f"Đã lưu thành công {len(saved_summaries)} chỉ số: {', '.join(saved_summaries)} vào hồ sơ sức khỏe.{warning_text}"
+            else:
+                msg = (
+                    f"Đã lưu thành công {len(saved_summaries)} chỉ số ({', '.join(saved_summaries)}), "
+                    f"nhưng gặp lỗi với {len(errors)} chỉ số: {'; '.join(errors)}.{warning_text}"
+                )
 
             return VoiceCommandResponse(
                 status=VoiceResponseStatus.SUCCESS,
                 session_id=session_id,
                 intent="create_health_record",
-                urgency=UrgencyLevel(urgency) if urgency in UrgencyLevel.__members__ else UrgencyLevel.MODERATE,
-                response_message=f"Đã lưu thành công chỉ số {metric_type} ({detail_val} {payload.unit}) vào hồ sơ sức khỏe.{warning_text}",
-                api_result=res
+                urgency=response_urgency,
+                collected_data={"records": complete_records},
+                response_message=msg,
+                api_result=packed_api_result,
+                api_results=succeeded_results
             )
-        except Exception as e:
-            return VoiceCommandResponse(
-                status=VoiceResponseStatus.ERROR,
-                session_id=session_id,
-                response_message=f"Đã xảy ra lỗi khi lưu vào hệ thống: {str(e)}"
-            )
+
+        return VoiceCommandResponse(
+            status=VoiceResponseStatus.ERROR,
+            session_id=session_id,
+            intent="create_health_record",
+            urgency=response_urgency,
+            response_message=f"Đã xảy ra lỗi khi lưu vào hệ thống: {'; '.join(errors)}"
+        )
 
 voice_service = VoiceService()

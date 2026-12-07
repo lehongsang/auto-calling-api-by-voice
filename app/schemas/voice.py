@@ -32,3 +32,7 @@ class VoiceCommandResponse(BaseModel):
     missing_fields: Optional[List[str]] = None
     collected_data: Optional[Dict[str, Any]] = None
     api_result: Optional[Dict[str, Any]] = None
+    api_results: Optional[List[Dict[str, Any]]] = Field(
+        default=None,
+        description="Danh sách kết quả trả về từ Backend khi lưu nhiều chỉ số cùng lúc"
+    )
