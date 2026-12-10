@@ -12,7 +12,13 @@ from app.schemas.voice import (
 from app.schemas.health_record import CreateHealthRecordPayload, HealthMetricType
 from app.schemas.care_request import CreateCareRequestPayload
 from app.services.session_manager import session_manager
-from app.services.ai_engine import ai_engine, _normalize_records_from_params, _check_dangerous_vitals
+from app.services.ai_engine import (
+    ai_engine,
+    _normalize_records_from_params,
+    _check_dangerous_vitals,
+    convert_glucose_to_dual_units,
+    validate_health_record,
+)
 from app.services.vndoctor_client import vndoctor_client
 
 logger = logging.getLogger(__name__)
@@ -44,10 +50,32 @@ def _format_metric_number(val: float) -> str:
 
 def _format_record_summary(metric_type: str, value_numeric: float, secondary_value: Optional[float], unit: str) -> str:
     name_vi = METRIC_NAME_VI.get(metric_type, metric_type)
+    if metric_type == "BLOOD_GLUCOSE" and secondary_value is not None:
+        return f"{name_vi} ({_format_metric_number(value_numeric)} mmol/L / {_format_metric_number(secondary_value)} mg/dL)"
     detail_val = _format_metric_number(value_numeric)
     if secondary_value is not None:
         detail_val += f"/{_format_metric_number(secondary_value)}"
     return f"{name_vi} ({detail_val} {unit})"
+
+def _build_validation_prompt(rec: Dict[str, Any], issue: Dict[str, Any]) -> str:
+    """Tạo câu hỏi xác nhận lại khi phát hiện chỉ số vượt ngưỡng nghi nhầm lẫn."""
+    metric_type = str(rec.get("metricType") or "")
+    unit = rec.get("unit") or DEFAULT_UNIT_MAP.get(metric_type, "")
+    val_num = float(rec["valueNumeric"])
+    sec_val = float(rec["secondaryValue"]) if rec.get("secondaryValue") is not None else None
+    summary = _format_record_summary(metric_type, val_num, sec_val, unit)
+
+    if metric_type == "BLOOD_GLUCOSE" and issue.get("suggest_mg_dl"):
+        return (
+            f"Cháu thấy chỉ số {summary} có vẻ bị nhầm lẫn ({issue['reason']}). "
+            f"Bác vừa đo theo đơn vị mg/dL hay muốn đọc lại số đo mmol/L giúp cháu ạ?"
+        )
+
+    reason = issue.get("reason") or "chỉ số nằm ngoài ngưỡng đo hợp lệ"
+    return (
+        f"Cháu thấy chỉ số {summary} có vẻ bị nhầm lẫn ({reason}). "
+        f"Bác kiểm tra và đọc lại giúp cháu, hoặc nói 'bỏ qua' nếu không muốn lưu chỉ số này nhé ạ."
+    )
 
 def _merge_health_records(
     prev_records: List[Dict[str, Any]],
@@ -62,7 +90,9 @@ def _merge_health_records(
     incoming_types = {r.get("metricType") for r in incoming_records if r.get("metricType")}
     merged: List[Dict[str, Any]] = [
         rec for rec in prev_records
-        if rec.get("valueNumeric") is not None and rec.get("metricType") not in incoming_types
+        if not rec.get("_invalid")
+        and rec.get("valueNumeric") is not None
+        and rec.get("metricType") not in incoming_types
     ]
     merged.extend(incoming_records)
     return merged
@@ -134,6 +164,14 @@ class VoiceService:
             transcript=request.transcript,
             previous_session=previous_session
         )
+
+        # Nếu đang ở kịch bản hỏi lại chỉ số nghi nhầm lẫn mà LLM trả unknown -> dùng fallback xử lý ngữ cảnh
+        if (
+            previous_session
+            and previous_session.get("validation_step") == "CONFIRM_OR_RETRY_VITAL"
+            and extraction.get("intent") == "unknown"
+        ):
+            extraction = ai_engine._rule_based_parse(request.transcript, previous_session)
 
         intent = extraction.get("intent")
         urgency = extraction.get("urgency", UrgencyLevel.LOW.value)
@@ -248,6 +286,17 @@ class VoiceService:
     ) -> VoiceCommandResponse:
         """Xử lý câu trả lời Xác nhận (ừ, gửi đi / không, thôi)"""
         confirmed = current_params.get("confirmed", True)
+
+        if previous_session and previous_session.get("validation_step") == "CONFIRM_OR_RETRY_VITAL":
+            if not confirmed:
+                session_manager.clear_session(session_id)
+                return VoiceCommandResponse(
+                    status=VoiceResponseStatus.SUCCESS,
+                    session_id=session_id,
+                    intent="create_health_record",
+                    urgency=UrgencyLevel.LOW,
+                    response_message="Dạ vâng, cháu đã bỏ qua chỉ số vừa rồi ạ. Khi nào cần lưu lại bác cứ đọc cho cháu nhé!"
+                )
 
         if not previous_session or previous_session.get("intent") != "create_care_request":
             session_manager.clear_session(session_id)
@@ -507,6 +556,23 @@ class VoiceService:
                 response_message="Bác muốn ghi nhận chỉ số nào ạ? Ví dụ như huyết áp, nhịp tim hay đường huyết?"
             )
 
+        if current_params.get("retry_requested"):
+            session_manager.save_session(session_id, {
+                "intent": "create_health_record",
+                "validation_step": "CONFIRM_OR_RETRY_VITAL",
+                "parameters": {"records": valid_records},
+                "health_profile_id": health_profile_id
+            })
+            return VoiceCommandResponse(
+                status=VoiceResponseStatus.NEED_MORE_INFO,
+                session_id=session_id,
+                intent="create_health_record",
+                urgency=UrgencyLevel.MODERATE,
+                missing_fields=["valueNumeric"],
+                collected_data={"records": valid_records},
+                response_message="Dạ vâng, bác cứ đo hoặc kiểm tra lại rồi đọc số chính xác giúp cháu nhé!"
+            )
+
         complete_records = [r for r in valid_records if r.get("valueNumeric") is not None]
         incomplete_records = [r for r in valid_records if r.get("valueNumeric") is None]
 
@@ -527,7 +593,58 @@ class VoiceService:
                 response_message=f"Bác vừa đo chỉ số {metric_name_vi} được bao nhiêu ạ?"
             )
 
+        # Kiểm tra validate từng chỉ số đủ dữ liệu (tạo kịch bản hỏi lại nếu nghi nhầm lẫn)
+        valid_complete_records: List[Dict[str, Any]] = []
+        invalid_records_with_issues: List[tuple[Dict[str, Any], Dict[str, Any]]] = []
+        for rec in complete_records:
+            issue = validate_health_record(rec)
+            if issue is not None:
+                flagged = dict(rec)
+                flagged["_invalid"] = True
+                invalid_records_with_issues.append((flagged, issue))
+            else:
+                valid_complete_records.append(rec)
+
+        invalid_records = [item[0] for item in invalid_records_with_issues]
+
+        if not valid_complete_records and invalid_records_with_issues:
+            pending_records = invalid_records + incomplete_records
+            session_manager.save_session(session_id, {
+                "intent": "create_health_record",
+                "validation_step": "CONFIRM_OR_RETRY_VITAL",
+                "parameters": {"records": pending_records},
+                "health_profile_id": health_profile_id
+            })
+            first_invalid, first_issue = invalid_records_with_issues[0]
+            return VoiceCommandResponse(
+                status=VoiceResponseStatus.NEED_MORE_INFO,
+                session_id=session_id,
+                intent="create_health_record",
+                urgency=UrgencyLevel.MODERATE,
+                missing_fields=["valueNumeric"],
+                collected_data={"records": pending_records},
+                response_message=_build_validation_prompt(first_invalid, first_issue)
+            )
+
         if not health_profile_id:
+            if invalid_records_with_issues:
+                pending_records = valid_complete_records + invalid_records + incomplete_records
+                session_manager.save_session(session_id, {
+                    "intent": "create_health_record",
+                    "validation_step": "CONFIRM_OR_RETRY_VITAL",
+                    "parameters": {"records": pending_records}
+                })
+                first_invalid, first_issue = invalid_records_with_issues[0]
+                return VoiceCommandResponse(
+                    status=VoiceResponseStatus.NEED_MORE_INFO,
+                    session_id=session_id,
+                    intent="create_health_record",
+                    urgency=UrgencyLevel.MODERATE,
+                    missing_fields=["valueNumeric"],
+                    collected_data={"records": pending_records},
+                    response_message=_build_validation_prompt(first_invalid, first_issue)
+                )
+
             session_manager.save_session(session_id, {
                 "intent": "create_health_record",
                 "parameters": {"records": valid_records}
@@ -541,12 +658,12 @@ class VoiceService:
                 response_message="Bác muốn lưu chỉ số này vào hồ sơ sức khỏe của ai ạ? Bác vui lòng chọn hồ sơ trên màn hình nhé."
             )
 
-        # Xây dựng payload cho tất cả các chỉ số đã đủ dữ liệu
+        # Xây dựng payload cho tất cả các chỉ số hợp lệ
         payloads: List[CreateHealthRecordPayload] = []
         build_errors: List[str] = []
-        has_urgent = urgency == UrgencyLevel.URGENT.value or urgency == "URGENT"
+        has_urgent = False
 
-        for rec in complete_records:
+        for rec in valid_complete_records:
             metric_type = str(rec["metricType"])
             try:
                 metric_enum = HealthMetricType(metric_type)
@@ -556,10 +673,13 @@ class VoiceService:
                 build_errors.append(f"{METRIC_NAME_VI.get(metric_type, metric_type)}: dữ liệu không hợp lệ ({e})")
                 continue
 
+            unit = rec.get("unit") or DEFAULT_UNIT_MAP.get(metric_type, "")
+            if metric_type == "BLOOD_GLUCOSE":
+                val_num, sec_val, unit = convert_glucose_to_dual_units(val_num, unit)
+
             if _check_dangerous_vitals(metric_type, val_num, sec_val):
                 has_urgent = True
 
-            unit = rec.get("unit") or DEFAULT_UNIT_MAP.get(metric_type, "")
             note = rec.get("note") or "Ghi nhận qua giọng nói"
             payloads.append(CreateHealthRecordPayload(
                 healthProfileId=health_profile_id,
@@ -613,6 +733,29 @@ class VoiceService:
                 }
             )
 
+        # Nếu có chỉ số nghi nhầm lẫn (vượt ngưỡng validate) -> lưu vào session để hỏi xác nhận/đọc lại
+        if invalid_records_with_issues:
+            pending_records = invalid_records + incomplete_records
+            session_manager.save_session(session_id, {
+                "intent": "create_health_record",
+                "validation_step": "CONFIRM_OR_RETRY_VITAL",
+                "parameters": {"records": pending_records},
+                "health_profile_id": health_profile_id
+            })
+            first_invalid, first_issue = invalid_records_with_issues[0]
+            prefix = f"Đã lưu chỉ số {', '.join(saved_summaries)}. " if saved_summaries else ""
+            return VoiceCommandResponse(
+                status=VoiceResponseStatus.NEED_MORE_INFO,
+                session_id=session_id,
+                intent="create_health_record",
+                urgency=response_urgency,
+                missing_fields=["valueNumeric"],
+                collected_data={"records": pending_records, "saved": saved_summaries},
+                api_result=packed_api_result,
+                api_results=succeeded_results or None,
+                response_message=f"{prefix}{_build_validation_prompt(first_invalid, first_issue)}{warning_text}"
+            )
+
         # Nếu còn chỉ số khác trong cùng câu chưa có giá trị -> lưu lại phần thiếu vào session để hỏi tiếp
         if incomplete_records:
             session_manager.save_session(session_id, {
@@ -652,7 +795,7 @@ class VoiceService:
                 session_id=session_id,
                 intent="create_health_record",
                 urgency=response_urgency,
-                collected_data={"records": complete_records},
+                collected_data={"records": valid_complete_records},
                 response_message=msg,
                 api_result=packed_api_result,
                 api_results=succeeded_results

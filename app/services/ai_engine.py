@@ -53,6 +53,10 @@ Nhiệm vụ của bạn:
          {"metricType": "BLOOD_GLUCOSE", "valueNumeric": 80, "secondaryValue": null, "unit": "mmol/L", "note": null}
        ]
      * Nếu có chỉ số nguy hiểm (huyết áp >= 180/120 hoặc <= 80/50, nhịp tim > 150 hoặc < 40, SpO2 < 90, nhiệt độ > 40 hoặc < 35), đặt urgency = "URGENT".
+     * Với đường huyết (BLOOD_GLUCOSE): nếu bệnh nhân nói rõ đơn vị mg/dL (hoặc mg, miligam) thì đặt unit = "mg/dL"; nếu không nói đơn vị thì mặc định unit = "mmol/L" (giữ nguyên số bệnh nhân đọc vào valueNumeric).
+     * Nếu phiên trước đang ở bước kiểm tra lại chỉ số nghi nhầm lẫn (validation_step = "CONFIRM_OR_RETRY_VITAL"):
+       - Nếu bệnh nhân đọc số mới hoặc xác nhận đơn vị ("mg/dL", "mmol/L"), giữ intent = "create_health_record" và cập nhật vào `records`.
+       - Nếu bệnh nhân muốn bỏ qua/hủy ("bỏ qua", "thôi", "hủy", "không"), trả intent = "confirmation" với `confirmed: false`.
      * Nếu phiên trước đang chờ bệnh nhân bổ sung số đo cho một chỉ số và bệnh nhân chỉ trả lời số (vd: "80" hoặc "130/85"), giữ intent = "create_health_record" và điền số vào `records` tương ứng.
 
    - Với 'create_care_request' (Đặc biệt cho quy trình Sàng lọc lâm sàng):
@@ -133,6 +137,109 @@ HEALTH_METRIC_SPECS: List[Dict[str, Any]] = [
 ]
 
 DURATION_FOLLOWING_RE = re.compile(r"^\s*\d+(?:[.,]\d+)?\s*(?:tiếng|giờ|ngày|phút|tuần|tháng)\b", re.IGNORECASE)
+MG_DL_RE = re.compile(r"(?:mg\s*/\s*dl|mgdl|miligam)", re.IGNORECASE)
+MMOL_L_RE = re.compile(r"(?:mmol\s*/\s*l|mmoll|mmol)", re.IGNORECASE)
+
+GLUCOSE_CONVERSION_FACTOR = 18.0
+
+# Ngưỡng validate hợp lệ cho từng chỉ số sức khỏe
+VITAL_VALIDATION_RULES: Dict[str, Dict[str, Any]] = {
+    "SPO2": {"min": 30.0, "max": 100.0, "label": "30 - 100%"},
+    "HEART_RATE": {"min": 20.0, "max": 250.0, "label": "20 - 250 bpm"},
+    "TEMPERATURE": {"min": 30.0, "max": 45.0, "label": "30 - 45 °C"},
+    "WEIGHT": {"min": 1.0, "max": 500.0, "label": "1 - 500 kg"},
+    "BLOOD_PRESSURE": {
+        "min": 50.0,
+        "max": 300.0,
+        "label": "50 - 300 mmHg",
+        "sec_min": 30.0,
+        "sec_max": 200.0,
+        "sec_label": "30 - 200 mmHg",
+    },
+    "BLOOD_GLUCOSE": {
+        "mmol/L": {"min": 1.1, "max": 33.3, "label": "1.1 - 33.3 mmol/L"},
+        "mg/dL": {"min": 20.0, "max": 600.0, "label": "20 - 600 mg/dL"},
+    },
+}
+
+def convert_glucose_to_dual_units(value: float, unit: Optional[str]) -> tuple[float, float, str]:
+    """
+    Quy đổi đường huyết sang cả 2 đơn vị:
+    - valueNumeric: mmol/L
+    - secondaryValue: mg/dL
+    - unit: luôn trả 'mmol/L' làm đơn vị chính cho payload BE
+    """
+    val = float(value)
+    if unit and unit.strip().lower() == "mg/dl":
+        mg_dl = round(val, 1)
+        mmol_l = round(val / GLUCOSE_CONVERSION_FACTOR, 2)
+        return mmol_l, mg_dl, "mmol/L"
+    mmol_l = round(val, 2)
+    mg_dl = round(val * GLUCOSE_CONVERSION_FACTOR, 1)
+    return mmol_l, mg_dl, "mmol/L"
+
+def validate_health_record(rec: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """
+    Kiểm tra tính hợp lệ của một chỉ số sức khỏe.
+    Trả về None nếu hợp lệ, hoặc dict mô tả lỗi nếu vượt ngưỡng nghi nhầm lẫn.
+    """
+    metric_type = str(rec.get("metricType") or "")
+    raw_val = rec.get("valueNumeric")
+    if raw_val is None:
+        return None
+
+    try:
+        val = float(raw_val)
+        sec_val = float(rec["secondaryValue"]) if rec.get("secondaryValue") is not None else None
+    except (ValueError, TypeError):
+        return {"reason": "giá trị đo không phải là số hợp lệ", "range_label": "", "suggest_mg_dl": False}
+
+    if metric_type == "BLOOD_GLUCOSE":
+        raw_unit = str(rec.get("unit") or "mmol/L").strip()
+        unit_key = "mg/dL" if raw_unit.lower() == "mg/dl" else "mmol/L"
+        rule = VITAL_VALIDATION_RULES["BLOOD_GLUCOSE"][unit_key]
+        if not (rule["min"] <= val <= rule["max"]):
+            suggest_mg_dl = unit_key == "mmol/L" and (20.0 <= val <= 600.0)
+            return {
+                "reason": f"mức hợp lệ là {rule['label']}",
+                "range_label": rule["label"],
+                "suggest_mg_dl": suggest_mg_dl,
+            }
+        return None
+
+    if metric_type == "BLOOD_PRESSURE":
+        rule = VITAL_VALIDATION_RULES["BLOOD_PRESSURE"]
+        if not (rule["min"] <= val <= rule["max"]):
+            return {
+                "reason": f"huyết áp tâm thu hợp lệ là {rule['label']}",
+                "range_label": rule["label"],
+                "suggest_mg_dl": False,
+            }
+        if sec_val is not None:
+            if not (rule["sec_min"] <= sec_val <= rule["sec_max"]):
+                return {
+                    "reason": f"huyết áp tâm trương hợp lệ là {rule['sec_label']}",
+                    "range_label": rule["sec_label"],
+                    "suggest_mg_dl": False,
+                }
+            if sec_val >= val:
+                return {
+                    "reason": "huyết áp tâm thu cần lớn hơn huyết áp tâm trương",
+                    "range_label": f"tâm thu {rule['label']}, tâm trương {rule['sec_label']}",
+                    "suggest_mg_dl": False,
+                }
+        return None
+
+    if metric_type in VITAL_VALIDATION_RULES:
+        rule = VITAL_VALIDATION_RULES[metric_type]
+        if not (rule["min"] <= val <= rule["max"]):
+            return {
+                "reason": f"mức hợp lệ là {rule['label']}",
+                "range_label": rule["label"],
+                "suggest_mg_dl": False,
+            }
+
+    return None
 
 # 🔴 URGENT: Triệu chứng nguy hiểm tính mạng
 URGENT_KEYWORDS = [
@@ -178,7 +285,8 @@ CONFIRM_POSITIVE = ["ừ", "ừm", "ờ", "ok", "được", "gửi đi", "gửi"
 CONFIRM_NEGATIVE = ["không", "thôi", "khỏi", "hủy", "bỏ", "đừng", "chưa", "để sau", "không cần", "không gửi", "theo dõi thêm", "để tôi xem sao"]
 
 def extract_vietnamese_numbers(text: str) -> list[float]:
-    digits = re.findall(r'\d+(?:[.,]\d+)?', text)
+    normalized = re.sub(r"(\d+)\s+phẩy\s+(\d+)", r"\1.\2", text, flags=re.IGNORECASE)
+    digits = re.findall(r'\d+(?:[.,]\d+)?', normalized)
     if digits:
         return [float(d.replace(',', '.')) for d in digits]
         
@@ -271,7 +379,7 @@ def _extract_health_records(text: str) -> List[Dict[str, Any]]:
         sec_val = seg_nums[1] if (metric_type == "BLOOD_PRESSURE" and len(seg_nums) > 1) else None
 
         unit = spec["unit"]
-        if metric_type == "BLOOD_GLUCOSE" and "mg/dl" in segment.lower():
+        if metric_type == "BLOOD_GLUCOSE" and MG_DL_RE.search(segment):
             unit = "mg/dL"
 
         records.append({
@@ -453,7 +561,7 @@ class AiEngine:
         if records:
             result["parameters"] = {"records": records}
             for rec in records:
-                if _check_dangerous_vitals(
+                if validate_health_record(rec) is None and _check_dangerous_vitals(
                     rec.get("metricType", ""),
                     rec.get("valueNumeric"),
                     rec.get("secondaryValue")
@@ -528,6 +636,7 @@ class AiEngine:
         prev_intent = previous_session.get("intent") if previous_session else None
         prev_params = previous_session.get("parameters", {}) if previous_session else {}
         prev_step = previous_session.get("screening_step") if previous_session else None
+        prev_validation_step = previous_session.get("validation_step") if previous_session else None
 
         # ============================================================
         # 0. XỬ LÝ XÁC NHẬN (CONFIRMATION) KHI ĐANG Ở BƯỚC HỎI Ý KIẾN
@@ -541,6 +650,18 @@ class AiEngine:
                     "parameters": {"confirmed": True}
                 }
             if any(kw in text for kw in CONFIRM_NEGATIVE):
+                return {
+                    "intent": "confirmation",
+                    "urgency": "LOW",
+                    "confidence": 0.95,
+                    "parameters": {"confirmed": False}
+                }
+
+        # ============================================================
+        # 0b. XỬ LÝ KỊCH BẢN VALIDATE CHỈ SỐ NGHI NHẦM LẪN
+        # ============================================================
+        if prev_validation_step == "CONFIRM_OR_RETRY_VITAL":
+            if "bỏ qua" in text or any(kw in text for kw in CONFIRM_NEGATIVE):
                 return {
                     "intent": "confirmation",
                     "urgency": "LOW",
@@ -583,7 +704,9 @@ class AiEngine:
         if extracted_records:
             urgency = "MODERATE"
             for rec in extracted_records:
-                if _check_dangerous_vitals(rec["metricType"], rec.get("valueNumeric"), rec.get("secondaryValue")):
+                if validate_health_record(rec) is None and _check_dangerous_vitals(
+                    rec["metricType"], rec.get("valueNumeric"), rec.get("secondaryValue")
+                ):
                     urgency = "URGENT"
                     break
             return {
@@ -593,26 +716,40 @@ class AiEngine:
                 "parameters": {"records": extracted_records}
             }
 
-        # Nếu phiên trước đang hỏi bổ sung số đo cho các chỉ số chưa đủ giá trị
+        # Nếu phiên trước đang hỏi bổ sung số đo hoặc xác nhận lại chỉ số nghi nhầm lẫn
         if prev_intent == "create_health_record":
             prev_records = _normalize_records_from_params(prev_params)
             nums = extract_vietnamese_numbers(text)
-            if prev_records and nums:
+            specified_mg_dl = bool(MG_DL_RE.search(text))
+            specified_mmol_l = bool(MMOL_L_RE.search(text))
+
+            if prev_records and (nums or specified_mg_dl or specified_mmol_l):
                 updated_records: List[Dict[str, Any]] = []
                 num_idx = 0
                 for rec in prev_records:
                     rec_copy = dict(rec)
-                    if rec_copy.get("valueNumeric") is None and num_idx < len(nums):
-                        rec_copy["valueNumeric"] = nums[num_idx]
-                        num_idx += 1
-                        if rec_copy.get("metricType") == "BLOOD_PRESSURE" and num_idx < len(nums):
-                            rec_copy["secondaryValue"] = nums[num_idx]
+                    needs_update = rec_copy.get("valueNumeric") is None or rec_copy.pop("_invalid", False)
+                    if needs_update:
+                        if rec_copy.get("metricType") == "BLOOD_GLUCOSE":
+                            if specified_mg_dl:
+                                rec_copy["unit"] = "mg/dL"
+                            elif specified_mmol_l:
+                                rec_copy["unit"] = "mmol/L"
+
+                        if num_idx < len(nums):
+                            rec_copy["valueNumeric"] = nums[num_idx]
                             num_idx += 1
+                            if rec_copy.get("metricType") == "BLOOD_PRESSURE":
+                                rec_copy["secondaryValue"] = nums[num_idx] if num_idx < len(nums) else None
+                                if rec_copy["secondaryValue"] is not None:
+                                    num_idx += 1
                     updated_records.append(rec_copy)
 
                 urgency = "MODERATE"
                 for rec in updated_records:
-                    if _check_dangerous_vitals(rec.get("metricType", ""), rec.get("valueNumeric"), rec.get("secondaryValue")):
+                    if validate_health_record(rec) is None and _check_dangerous_vitals(
+                        rec.get("metricType", ""), rec.get("valueNumeric"), rec.get("secondaryValue")
+                    ):
                         urgency = "URGENT"
                         break
                 return {
@@ -620,6 +757,16 @@ class AiEngine:
                     "urgency": urgency,
                     "confidence": 0.90,
                     "parameters": {"records": updated_records}
+                }
+
+            if prev_validation_step == "CONFIRM_OR_RETRY_VITAL" and prev_records and any(
+                kw in text for kw in ["nhầm", "sai", "đo lại", "đọc lại", "lại nhé", "chờ chút"]
+            ):
+                return {
+                    "intent": "create_health_record",
+                    "urgency": "MODERATE",
+                    "confidence": 0.90,
+                    "parameters": {"records": prev_records, "retry_requested": True}
                 }
 
         # ============================================================
