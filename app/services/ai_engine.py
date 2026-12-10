@@ -171,11 +171,11 @@ def convert_glucose_to_dual_units(value: float, unit: Optional[str]) -> tuple[fl
     """
     val = float(value)
     if unit and unit.strip().lower() == "mg/dl":
-        mg_dl = round(val, 1)
+        mg_dl = round(val, 2)
         mmol_l = round(val / GLUCOSE_CONVERSION_FACTOR, 2)
         return mmol_l, mg_dl, "mmol/L"
     mmol_l = round(val, 2)
-    mg_dl = round(val * GLUCOSE_CONVERSION_FACTOR, 1)
+    mg_dl = round(val * GLUCOSE_CONVERSION_FACTOR, 2)
     return mmol_l, mg_dl, "mmol/L"
 
 def validate_health_record(rec: Dict[str, Any]) -> Optional[Dict[str, Any]]:
